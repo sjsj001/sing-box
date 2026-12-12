@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	snellprotocol "github.com/sagernet/sing-snell"
+	"github.com/sagernet/sing-snell/snellv4"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -154,19 +156,21 @@ func TestValidateSnellOutboundObfs(t *testing.T) {
 }
 
 func TestQUICDestCacheRetainsAllEntriesUntilExpiry(t *testing.T) {
-	outbound := &Outbound{quicDestCache: expiringmap.New[quicDestCacheKey, uint64](20 * time.Millisecond)}
-	t.Cleanup(outbound.quicDestCache.Close)
-	source := M.ParseSocksaddr("127.0.0.1:1000")
-	const destinationCount = 2048
-	for index := range destinationCount {
-		outbound.markQUICDest(source, M.ParseSocksaddrHostPort("example.com", uint16(index+1)))
-	}
-	require.Equal(t, destinationCount, outbound.quicDestCache.Len())
-	require.True(t, outbound.isRecentQUICDest(source, M.ParseSocksaddr("example.com:1")))
-	require.True(t, outbound.isRecentQUICDest(source, M.ParseSocksaddr("example.com:2048")))
-	require.Eventually(t, func() bool {
-		return outbound.quicDestCache.Len() == 0
-	}, time.Second, 10*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		outbound := &Outbound{quicDestCache: expiringmap.New[quicDestCacheKey, uint64](20 * time.Millisecond)}
+		defer outbound.quicDestCache.Close()
+		source := M.ParseSocksaddr("127.0.0.1:1000")
+		const destinationCount = 2048
+		for index := range destinationCount {
+			outbound.markQUICDest(source, M.ParseSocksaddrHostPort("example.com", uint16(index+1)))
+		}
+		require.Equal(t, destinationCount, outbound.quicDestCache.Len())
+		require.True(t, outbound.isRecentQUICDest(source, M.ParseSocksaddr("example.com:1")))
+		require.True(t, outbound.isRecentQUICDest(source, M.ParseSocksaddr("example.com:2048")))
+		time.Sleep(21 * time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, outbound.quicDestCache.Len())
+	})
 }
 
 func TestQUICDestCacheLookupRefreshesTTL(t *testing.T) {
@@ -572,4 +576,42 @@ func startTestSnellOutbound(t *testing.T, outbound *Outbound) *adapter.Scope {
 	t.Cleanup(func() { require.NoError(t, scope.Close()) })
 	require.NoError(t, outbound.Start(adapter.StartStateInitialize, scope))
 	return scope
+}
+
+// The client's first record of a connection: the cost a v5 outbound pays per
+// new connection, reuse session and UoT session before its first byte leaves.
+// Its padding dominates it.
+func BenchmarkClientFirstRecord(b *testing.B) {
+	client, err := snellv4.NewClient(snellv4.ClientOptions{PSK: []byte("test-password")})
+	require.NoError(b, err)
+	request := []byte("GET /1000 HTTP/1.1\r\nHost: 127.0.0.1:18081\r\nUser-Agent: curl/8.0\r\nAccept: */*\r\n\r\n")
+	destination := M.ParseSocksaddr("127.0.0.1:18081")
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			conn := client.DialEarlyConn(discardConn{}, destination)
+			_, _ = conn.Write(request)
+		}
+	})
+}
+
+type discardConn struct{ net.Conn }
+
+func (discardConn) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestClearedLazyPacketDeadlineStaysClearedAfterInitialization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		destination := M.ParseSocksaddr("example.com:443")
+		outbound := &Outbound{dialer: &lazyPacketTestDialer{conn: new(captureQUICProxyWritesConn)}, psk: []byte("test-password"), userKey: []byte("alice")}
+		conn := newQUICProxyLazyPacketConn(t.Context(), outbound, M.Socksaddr{}, destination, true)
+		defer conn.Close()
+		require.NoError(t, conn.SetWriteDeadline(time.Now().Add(time.Second)))
+		packet := []byte{0x40, 1, 2, 3}
+		_, err := conn.WriteTo(packet, destination)
+		require.NoError(t, err)
+		require.NoError(t, conn.SetWriteDeadline(time.Time{}))
+		time.Sleep(2 * time.Second)
+		n, err := conn.WriteTo(packet, destination)
+		require.NoError(t, err)
+		require.Equal(t, len(packet), n)
+	})
 }

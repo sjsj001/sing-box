@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"slices"
@@ -145,6 +146,17 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		err        error
 		observer   dialFailureObserver
 	)
+	if timing := dialer.ConnectTimingFromContext(ctx); timing != nil {
+		// Anything but the direct outbound establishes a proxy session rather
+		// than a connection to the destination, so its span must not be reported
+		// as a connect time. Group outbounds resolve to unknown leaves and count
+		// as relays too; a relay that can report a real connect time upgrades
+		// the timing itself.
+		if outbound, isOutbound := this.(adapter.Outbound); isOutbound && outbound.Type() != C.TypeDirect {
+			timing.MarkRelay()
+		}
+	}
+	dialStart := time.Now()
 	if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
 		remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
 	} else if len(metadata.DestinationAddresses) > 0 {
@@ -152,6 +164,9 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn, err = N.DialSerial(ctx, &observer, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
 	} else {
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
+	}
+	if err == nil {
+		dialer.ConnectTimingFromContext(ctx).RecordDial(time.Since(dialStart))
 	}
 	if err != nil {
 		var remoteString string
@@ -326,6 +341,13 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}
 	destination := bufio.NewPacketConn(remotePacketConn)
+	if timer, isTimer := conn.(*canceler.TimerPacketConn); isTimer {
+		// A connection without read deadlines (UoT over a naive HTTP/2
+		// stream) gets a timer that only cancels ctx, and neither copy below
+		// watches ctx: the session outlived its udp_timeout until the far
+		// end closed it.
+		context.AfterFunc(ctx, func() { common.Close(timer, destination) })
+	}
 	var done atomic.Bool
 	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
@@ -348,9 +370,47 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	}
 }
 
+// tcpCopyBatchSize is how many buffers a vectorised read may fill at once.
+//
+// After DefaultIncreaseBufferAfter (512 KB) a source that is a socket of its
+// own switches to vectorised reads, and the batch's buffers stay allocated
+// for as long as the copy runs, idle included: at sing's default of 8 that is
+// 8×32 KiB held by every long-lived download relayed straight from a socket
+// — measured at 48.5 MB for 200 idle snell→direct connections. Two measured
+// the same CPU as eight (0.29–0.34 s/GB for a snell v5 download, within
+// noise) and holds two.
+const tcpCopyBatchSize = 2
+
 func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+	n, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, tcpCopyBatchSize)
+	if direction && n == 0 && err != nil && !done.Load() {
+		reportDeferredFailure(destination, err)
+	}
 	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+}
+
+// reportDeferredFailure tells the inbound why a connection that was handed
+// over before it was established never delivered anything.
+//
+// An outbound may return a connection before it knows whether the destination
+// can be reached: smart does for every connection, so its failures arrive on
+// the first read, here, and not from the dial above where the inbound is told.
+// An inbound whose reply to the client rides on its first write (snell) has
+// said nothing yet at that point and can still say why; closed without it,
+// the client read every refusal, timeout and unreachable exit as the same
+// bare end of stream. An inbound that answers when the dial returns has
+// already answered, and is left alone.
+func reportDeferredFailure(inbound net.Conn, err error) {
+	if E.IsMulti(err, net.ErrClosed, io.ErrClosedPipe, os.ErrClosed, http.ErrServerClosed, context.Canceled) {
+		// This end gave it up: the upload side closes both connections before
+		// it marks the connection done, so the check above does not cover it.
+		// A wait that ran out is a failure like any other.
+		return
+	}
+	if _, answered := common.Cast[N.HandshakeSuccess](inbound); answered {
+		return
+	}
+	_ = N.ReportHandshakeFailure(inbound, err)
 }
 
 func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
@@ -359,13 +419,16 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	} else {
 		destinationWriter, _ := N.UnwrapCountWriter(destination, nil)
 		duplexDst, isDuplex := N.UnwrapWriter(destinationWriter).(N.WriteCloser)
-		if isDuplex {
-			err = duplexDst.CloseWrite()
-			if err != nil {
-				common.Close(source, destination)
-			}
-		} else {
+		if !isDuplex {
 			destination.Close()
+		} else if err = duplexDst.CloseWrite(); errors.Is(err, errors.ErrUnsupported) {
+			// A wrapper the unwrapping stops at, over something that cannot
+			// half-close, as smart's replayConn may be: the same as having no
+			// CloseWrite, not an error.
+			err = nil
+			destination.Close()
+		} else if err != nil {
+			common.Close(source, destination)
 		}
 	}
 	if done.Swap(true) {
@@ -479,7 +542,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 }
 
 func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketReader, destination N.PacketWriter, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	_, err := bufio.CopyPacket(destination, source)
+	_, err := bufio.CopyPacket(destination, batchCappedPacketReader{source})
 	if !direction {
 		if err == nil {
 			m.logger.DebugContext(ctx, "packet upload finished")

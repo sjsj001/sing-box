@@ -7,13 +7,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/rw"
 )
 
 const paddingCount = 8
@@ -33,6 +33,8 @@ func generatePaddingHeader() string {
 }
 
 type paddingConn struct {
+	header           [3]byte
+	headerRead       int
 	readPadding      int
 	writePadding     int
 	readRemaining    int
@@ -40,50 +42,38 @@ type paddingConn struct {
 }
 
 func (p *paddingConn) readWithPadding(reader io.Reader, buffer []byte) (n int, err error) {
-	if p.readRemaining > 0 {
-		if len(buffer) > p.readRemaining {
-			buffer = buffer[:p.readRemaining]
-		}
-		n, err = reader.Read(buffer)
-		if err != nil {
-			return
-		}
-		p.readRemaining -= n
-		return
+	if len(buffer) == 0 {
+		return 0, nil
 	}
-	if p.paddingRemaining > 0 {
-		err = rw.SkipN(reader, p.paddingRemaining)
+	for {
+		if p.readRemaining > 0 {
+			n, err = reader.Read(buffer[:min(len(buffer), p.readRemaining)])
+			p.readRemaining -= n
+			return n, err
+		}
+		if p.paddingRemaining > 0 {
+			// Reuse the caller's buffer for discarded bytes. A timeout can
+			// split the padding just as it can split a header or payload.
+			n, err = io.ReadFull(reader, buffer[:min(len(buffer), p.paddingRemaining)])
+			p.paddingRemaining -= n
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+		if p.readPadding == paddingCount {
+			return reader.Read(buffer)
+		}
+		n, err = io.ReadFull(reader, p.header[p.headerRead:])
+		p.headerRead += n
 		if err != nil {
-			return
+			return 0, err
 		}
-		p.paddingRemaining = 0
-	}
-	if p.readPadding < paddingCount {
-		var paddingHeader []byte
-		if len(buffer) >= 3 {
-			paddingHeader = buffer[:3]
-		} else {
-			paddingHeader = make([]byte, 3)
-		}
-		_, err = io.ReadFull(reader, paddingHeader)
-		if err != nil {
-			return
-		}
-		originalDataSize := int(binary.BigEndian.Uint16(paddingHeader[:2]))
-		paddingSize := int(paddingHeader[2])
-		if len(buffer) > originalDataSize {
-			buffer = buffer[:originalDataSize]
-		}
-		n, err = reader.Read(buffer)
-		if err != nil {
-			return
-		}
+		p.readRemaining = int(binary.BigEndian.Uint16(p.header[:2]))
+		p.paddingRemaining = int(p.header[2])
+		p.headerRead = 0
 		p.readPadding++
-		p.readRemaining = originalDataSize - n
-		p.paddingRemaining = paddingSize
-		return
 	}
-	return reader.Read(buffer)
 }
 
 func (p *paddingConn) writeWithPadding(writer io.Writer, data []byte) (n int, err error) {
@@ -125,20 +115,20 @@ func (p *paddingConn) writeBufferWithPadding(writer io.Writer, buffer *buf.Buffe
 
 func (p *paddingConn) writeChunked(writer io.Writer, data []byte) (n int, err error) {
 	for len(data) > 0 {
-		var chunk []byte
-		if len(data) > 65535 {
-			chunk = data[:65535]
-			data = data[65535:]
-		} else {
-			chunk = data
-			data = nil
+		limit := len(data)
+		if p.writePadding < paddingCount {
+			limit = 65535
 		}
-		var written int
-		written, err = p.writeWithPadding(writer, chunk)
+		size := min(len(data), limit)
+		written, writeErr := p.writeWithPadding(writer, data[:size])
 		n += written
-		if err != nil {
-			return
+		if writeErr != nil {
+			return n, writeErr
 		}
+		if written != size {
+			return n, io.ErrShortWrite
+		}
+		data = data[size:]
 	}
 	return
 }
@@ -165,7 +155,7 @@ func (p *paddingConn) writerMTU() int {
 }
 
 func (p *paddingConn) readerReplaceable() bool {
-	return p.readPadding == paddingCount
+	return p.readPadding == paddingCount && p.readRemaining == 0 && p.paddingRemaining == 0
 }
 
 func (p *paddingConn) writerReplaceable() bool {
@@ -175,6 +165,7 @@ func (p *paddingConn) writerReplaceable() bool {
 type naiveConn struct {
 	net.Conn
 	paddingConn
+	*responder
 }
 
 func (c *naiveConn) Read(p []byte) (n int, err error) {
@@ -183,14 +174,40 @@ func (c *naiveConn) Read(p []byte) (n int, err error) {
 }
 
 func (c *naiveConn) Write(p []byte) (n int, err error) {
+	if err = c.awaitServed(); err != nil {
+		return 0, err
+	}
 	n, err = c.writeChunked(c.Conn, p)
 	return n, wrapError(err)
 }
 
 func (c *naiveConn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
+	if err := c.awaitServed(); err != nil {
+		return err
+	}
 	err := c.writeBufferWithPadding(c.Conn, buffer)
 	return wrapError(err)
+}
+
+func (c *naiveConn) ConnHandshakeSuccess(conn net.Conn) error {
+	return c.success(conn)
+}
+
+func (c *naiveConn) HandshakeSuccess() error {
+	return c.success(nil)
+}
+
+func (c *naiveConn) HandshakeFailure(err error) error {
+	if c.responder == nil {
+		// Without a deferred response the reply is long gone, so fall back to
+		// what the generic path would have done with a plain connection.
+		if tcpConn, isTCPConn := common.Cast[interface{ SetLinger(int) error }](c.Conn); isTCPConn {
+			tcpConn.SetLinger(0)
+		}
+		return nil
+	}
+	return c.failure(err)
 }
 
 func (c *naiveConn) FrontHeadroom() int      { return c.frontHeadroom() }
@@ -205,7 +222,17 @@ type naiveH2Conn struct {
 	writer        io.Writer
 	flusher       http.Flusher
 	remoteAddress net.Addr
+	// emptyReadWaits: reader is the HTTP/2 server's request body; see
+	// waitReadable.
+	emptyReadWaits bool
+	// remote is what route dialed for this tunnel, handed over at
+	// ConnHandshakeSuccess, so that abort can end the tunnel once its request
+	// is over; see serveHTTP.
+	remoteAccess sync.Mutex
+	remote       net.Conn
+	aborted      bool
 	paddingConn
+	*responder
 }
 
 func (c *naiveH2Conn) Read(p []byte) (n int, err error) {
@@ -214,6 +241,9 @@ func (c *naiveH2Conn) Read(p []byte) (n int, err error) {
 }
 
 func (c *naiveH2Conn) Write(p []byte) (n int, err error) {
+	if err = c.awaitServed(); err != nil {
+		return 0, err
+	}
 	n, err = c.writeChunked(c.writer, p)
 	if err == nil {
 		c.flusher.Flush()
@@ -223,11 +253,52 @@ func (c *naiveH2Conn) Write(p []byte) (n int, err error) {
 
 func (c *naiveH2Conn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
+	if err := c.awaitServed(); err != nil {
+		return err
+	}
 	err := c.writeBufferWithPadding(c.writer, buffer)
 	if err == nil {
 		c.flusher.Flush()
 	}
 	return wrapError(err)
+}
+
+func (c *naiveH2Conn) ConnHandshakeSuccess(conn net.Conn) error {
+	c.remoteAccess.Lock()
+	aborted := c.aborted
+	if !aborted {
+		c.remote = conn
+	}
+	c.remoteAccess.Unlock()
+	if aborted {
+		// The request ended while the dial was in flight: the copies route
+		// is about to start fail at once on the closed remote, quietly,
+		// instead of one of them waiting on it.
+		_ = conn.Close()
+	}
+	return c.success(conn)
+}
+
+// abort ends the tunnel's remote side once the request is over: the client's
+// stream was reset or its connection is gone, so nothing more can reach the
+// client, and a copy still waiting on the remote would wait for as long as the
+// remote stays silent.
+func (c *naiveH2Conn) abort() {
+	c.remoteAccess.Lock()
+	c.aborted = true
+	remote := c.remote
+	c.remoteAccess.Unlock()
+	if remote != nil {
+		_ = remote.Close()
+	}
+}
+
+func (c *naiveH2Conn) HandshakeSuccess() error {
+	return c.success(nil)
+}
+
+func (c *naiveH2Conn) HandshakeFailure(err error) error {
+	return c.failure(err)
 }
 
 func wrapError(err error) error {

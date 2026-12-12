@@ -427,6 +427,7 @@ func (c *quicProxyLazyPacketConn) initialize(payload []byte) {
 			_ = c.conn.SetWriteDeadline(c.writeDeadline)
 		}
 	}
+	// Once initialized, socket deadlines govern all subsequent I/O.
 	c.readTimer.Set(time.Time{})
 	c.writeTimer.Set(time.Time{})
 	close(c.initDone)
@@ -698,10 +699,10 @@ func (c *quicProxyLazyPacketConn) LocalAddr() net.Addr {
 
 func (c *quicProxyLazyPacketConn) SetDeadline(deadline time.Time) error {
 	c.deadlineAccess.Lock()
+	defer c.deadlineAccess.Unlock()
 	select {
 	case <-c.initDone:
 		conn := c.conn
-		c.deadlineAccess.Unlock()
 		if conn != nil {
 			return conn.SetDeadline(deadline)
 		}
@@ -713,7 +714,6 @@ func (c *quicProxyLazyPacketConn) SetDeadline(deadline time.Time) error {
 	c.readTimer.Set(deadline)
 	c.writeTimer.Set(deadline)
 	initializing := c.initializing
-	c.deadlineAccess.Unlock()
 	if initializing != nil {
 		return initializing.SetWriteDeadline(deadline)
 	}
@@ -722,10 +722,10 @@ func (c *quicProxyLazyPacketConn) SetDeadline(deadline time.Time) error {
 
 func (c *quicProxyLazyPacketConn) SetReadDeadline(deadline time.Time) error {
 	c.deadlineAccess.Lock()
+	defer c.deadlineAccess.Unlock()
 	select {
 	case <-c.initDone:
 		conn := c.conn
-		c.deadlineAccess.Unlock()
 		if conn != nil {
 			return conn.SetReadDeadline(deadline)
 		}
@@ -734,16 +734,15 @@ func (c *quicProxyLazyPacketConn) SetReadDeadline(deadline time.Time) error {
 	}
 	c.readDeadline = deadline
 	c.readTimer.Set(deadline)
-	c.deadlineAccess.Unlock()
 	return nil
 }
 
 func (c *quicProxyLazyPacketConn) SetWriteDeadline(deadline time.Time) error {
 	c.deadlineAccess.Lock()
+	defer c.deadlineAccess.Unlock()
 	select {
 	case <-c.initDone:
 		conn := c.conn
-		c.deadlineAccess.Unlock()
 		if conn != nil {
 			return conn.SetWriteDeadline(deadline)
 		}
@@ -753,7 +752,6 @@ func (c *quicProxyLazyPacketConn) SetWriteDeadline(deadline time.Time) error {
 	c.writeDeadline = deadline
 	c.writeTimer.Set(deadline)
 	initializing := c.initializing
-	c.deadlineAccess.Unlock()
 	if initializing != nil {
 		return initializing.SetWriteDeadline(deadline)
 	}

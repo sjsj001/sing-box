@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/sniff"
 	C "github.com/sagernet/sing-box/constant"
@@ -59,6 +60,10 @@ func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata ad
 }
 
 func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	if answer := adapter.ProbeAnswerFromContext(ctx); answer != nil {
+		r.routeProbe(ctx, conn, metadata, onClose, answer)
+		return
+	}
 	err := r.routeConnection(ctx, conn, metadata, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -202,6 +207,9 @@ func isPassOutbound(manager adapter.OutboundManager, tag string) bool {
 func resolveOutbound(outbound adapter.Outbound, network string, metadata *adapter.InboundContext) ([]adapter.Outbound, error) {
 	chain := []adapter.Outbound{outbound}
 	for {
+		if handlesConnection(outbound, network) {
+			break
+		}
 		group, isGroup := outbound.(adapter.OutboundGroup)
 		if !isGroup {
 			break
@@ -222,6 +230,16 @@ func resolveOutbound(outbound adapter.Outbound, network string, metadata *adapte
 		return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", outbound.Tag())
 	}
 	return chain, nil
+}
+
+// A handler group owns dialing and replay; Selected only describes its default.
+func handlesConnection(outbound adapter.Outbound, network string) bool {
+	if network == N.NetworkTCP {
+		_, ok := outbound.(adapter.ConnectionHandler)
+		return ok
+	}
+	_, ok := outbound.(adapter.PacketConnectionHandler)
+	return ok
 }
 
 func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
@@ -641,6 +659,9 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 	if outbound == nil || depth > 8 {
 		return nil, adapter.PreMatchContinue
 	}
+	if handlesConnection(outbound, metadata.Network) {
+		return nil, adapter.PreMatchContinue
+	}
 	if preMatchGroup, isPreMatchGroup := outbound.(adapter.PreMatchOutboundGroup); isPreMatchGroup {
 		var selectedChain []adapter.Outbound
 		selected, action := preMatchGroup.SelectPreMatchOutbound(metadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
@@ -825,6 +846,10 @@ match:
 				r.actionSniffOverrideDestination(ctx, metadata, inputConn, inputPacketConn, false)
 			}
 		case *R.RuleActionResolve:
+			if adapter.ProbeAnswerFromContext(ctx) != nil {
+				// A heartbeat address never resolves; see routeProbe.
+				break
+			}
 			fatalErr = r.actionResolve(ctx, metadata, action)
 			if fatalErr != nil {
 				return
@@ -1062,6 +1087,7 @@ func (r *Router) actionResolve(ctx context.Context, metadata *adapter.InboundCon
 				return E.New("DNS server not found: ", action.Server)
 			}
 		}
+		lookupStart := time.Now()
 		addresses, err := r.dns.Lookup(adapter.WithContext(ctx, metadata), metadata.Destination.Fqdn, adapter.DNSQueryOptions{
 			Transport:              transport,
 			Strategy:               action.Strategy,
@@ -1074,6 +1100,9 @@ func (r *Router) actionResolve(ctx context.Context, metadata *adapter.InboundCon
 		if err != nil {
 			return err
 		}
+		// What finding the destination cost, for a hop that reports it to a
+		// client ranking exits; the dial that follows is handed an address.
+		dialer.ConnectTimingFromContext(ctx).RecordResolution(time.Since(lookupStart))
 		if action.MatchOnly {
 			metadata.CacheIPs = addresses
 			r.logger.DebugContext(ctx, "resolved [", strings.Join(F.MapToString(metadata.CacheIPs), " "), "] for match only")
