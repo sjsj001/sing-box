@@ -186,6 +186,7 @@ func testPingPongWithConn(t *testing.T, port uint16, cc func() (net.Conn, error)
 		if err != nil {
 			return
 		}
+		defer c.Close()
 
 		buf := make([]byte, 4)
 		if _, err := io.ReadFull(c, buf); err != nil {

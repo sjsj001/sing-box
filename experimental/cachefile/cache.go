@@ -28,6 +28,7 @@ var (
 	bucketExternalUI       = []byte("external_ui")
 	bucketBranch           = []byte("ref1nd")
 	bucketOutboundProvider = []byte("outbound_provider")
+	bucketSmart            = []byte("smart")
 
 	bucketNameList = []string{
 		string(bucketSelected),
@@ -36,6 +37,7 @@ var (
 		string(bucketRuleSet),
 		string(bucketExternalUI),
 		string(bucketBranch),
+		string(bucketSmart),
 		string(bucketRDRC),
 		string(bucketDNSCache),
 	}
@@ -227,23 +229,47 @@ func (c *CacheFile) start() error {
 		return E.Cause(err, "platform chown")
 	}
 	err = db.Batch(func(tx *bbolt.Tx) error {
-		return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
+		// Listed before anything is deleted, because bbolt does not promise a
+		// cursor survives a write underneath it.
+		//
+		// The nested pass also used to delete by the cache ID bucket's own name
+		// rather than by the child it was looking at, so with a cache ID
+		// configured it removed nothing and unknown buckets accumulated for the
+		// life of the file. Every name reachable there is on the list above, so
+		// making it work removes only what it was always meant to.
+		type nested struct {
+			parent *bbolt.Bucket
+			name   []byte
+		}
+		var (
+			roots    [][]byte
+			children []nested
+		)
+		err := tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
 			if name[0] == 0 {
 				return b.ForEachBucket(func(k []byte) error {
-					bucketName := string(k)
-					if !common.Contains(bucketNameList, bucketName) {
-						_ = b.DeleteBucket(name)
+					if !common.Contains(bucketNameList, string(k)) {
+						children = append(children, nested{b, append([]byte(nil), k...)})
 					}
 					return nil
 				})
-			} else {
-				bucketName := string(name)
-				if !(common.Contains(bucketNameList, bucketName) || strings.HasPrefix(bucketName, fakeipBucketPrefix)) {
-					_ = tx.DeleteBucket(name)
-				}
+			}
+			bucketName := string(name)
+			if !(common.Contains(bucketNameList, bucketName) || strings.HasPrefix(bucketName, fakeipBucketPrefix)) {
+				roots = append(roots, append([]byte(nil), name...))
 			}
 			return nil
 		})
+		if err != nil {
+			return err
+		}
+		for _, child := range children {
+			_ = child.parent.DeleteBucket(child.name)
+		}
+		for _, name := range roots {
+			_ = tx.DeleteBucket(name)
+		}
+		return nil
 	})
 	if err != nil {
 		db.Close()
@@ -269,6 +295,34 @@ func (c *CacheFile) database() *bbolt.DB {
 	c.dbAccess.RLock()
 	defer c.dbAccess.RUnlock()
 	return c.DB
+}
+
+// ErrNotOpen is what View and Batch return before the database is open.
+var ErrNotOpen = E.New("cache file is not open")
+
+// Database is the handle as it stands, read under the lock that guards its
+// replacement after a corrupt file is reset; nil before the cache file starts.
+func (c *CacheFile) Database() *bbolt.DB {
+	return c.database()
+}
+
+// View and Batch run a transaction for a caller outside this package the way
+// this package runs its own: on the current handle, and with a corrupt file
+// reset rather than left to take the process down. The handle is checked
+// first because the reset that recovery performs cannot handle there being
+// none.
+func (c *CacheFile) View(fn func(tx *bbolt.Tx) error) error {
+	if c.database() == nil {
+		return ErrNotOpen
+	}
+	return c.view(fn)
+}
+
+func (c *CacheFile) Batch(fn func(tx *bbolt.Tx) error) error {
+	if c.database() == nil {
+		return ErrNotOpen
+	}
+	return c.batch(fn)
 }
 
 func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {

@@ -9,6 +9,7 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -66,7 +67,11 @@ func createSelfSignedCertificate(t *testing.T, domain string) (caPem, certPem, k
 		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	domainTpl.DNSNames = append(domainTpl.DNSNames, domain)
+	if ip := net.ParseIP(domain); ip != nil {
+		domainTpl.IPAddresses = append(domainTpl.IPAddresses, ip)
+	} else {
+		domainTpl.DNSNames = append(domainTpl.DNSNames, domain)
+	}
 	cert, err := x509.CreateCertificate(rand.Reader, domainTpl, caTpl, key.Public(), caKey)
 	require.NoError(t, err)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
