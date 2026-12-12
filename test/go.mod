@@ -1,6 +1,6 @@
 module test
 
-go 1.26.0
+go 1.26.9
 
 require github.com/sagernet/sing-box v0.0.0
 
@@ -12,7 +12,7 @@ replace (
 	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261206174525-8efcaf2d7aee
 	github.com/sagernet/sing-box => ../
 	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261211072346-3479572e33a3
-	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
+	github.com/sagernet/sing-snell => ../third_party/sing-snell
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261211072345-dd6cfb405854
 )
 
@@ -75,7 +75,7 @@ require (
 	github.com/gaissmai/bart v0.26.1 // indirect
 	github.com/go-chi/chi/v5 v5.2.5 // indirect
 	github.com/go-chi/render v1.0.3 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.3 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect

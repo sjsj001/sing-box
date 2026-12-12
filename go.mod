@@ -1,6 +1,6 @@
 module github.com/sagernet/sing-box
 
-go 1.26.0
+go 1.26.9
 
 require (
 	filippo.io/age v1.3.1
@@ -94,7 +94,7 @@ replace (
 	// Keep the stable sing implementation for sing-ebpf and all consumers.
 	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261206174525-8efcaf2d7aee
 	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261211072346-3479572e33a3
-	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
+	github.com/sagernet/sing-snell => ./third_party/sing-snell
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261211072345-dd6cfb405854
 )
 
@@ -123,7 +123,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
 	github.com/gaissmai/bart v0.26.1 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.3 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/go4org/hashtriemap v0.0.0-20251130024219-545ba229f689 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect

@@ -1,0 +1,26 @@
+github.com/reF1nd/sing-snell@b932e92962e3785ea509265470881092053bfcf5 (refs/heads/reF1nd-main, "snellv5: Synchronize initial server writer publication")
+
+Plus two changes.
+
+The padding bits of a first record come from a ChaCha8 stream seeded from
+crypto/rand once per padding instead of four bytes of crypto/rand per bit, in
+two places:
+
+  - snellv5/record.go, the server side; snellv5/padding_test.go tests it.
+  - snellv4/record.go, the client sing-box's snell v4 and v5 outbounds both
+    use; snellv4/padding_test.go tests it.
+
+A non-reusable server tunnel implements N.HandshakeFailure, as a reusable one
+does: serverConn.HandshakeFailure in snellv5/server.go and snellv6/server.go
+sends ReplyError with the failure's code on the first record. sing-box's
+protocol/snell/inbound_failure_test.go tests it through the inbound, for both
+versions.
+
+go.mod's require line for github.com/sagernet/sing-snell names a sagernet
+version; the directory replace takes precedence over it, so the version
+there says nothing about this copy. To move to a newer reF1nd revision,
+replace this directory with it and re-apply the changes above.
+
+The changes are also kept as three commits on reF1nd-main in the sing-snell
+checkout beside sing-box (branch chacha8-b932e92), so the next update can
+cherry-pick them instead of re-applying by hand.

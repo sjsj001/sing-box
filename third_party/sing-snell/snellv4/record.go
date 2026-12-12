@@ -1,0 +1,774 @@
+package snellv4
+
+import (
+	standardbufio "bufio"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"io"
+	"math/big"
+	"math/bits"
+	mathrand "math/rand/v2"
+	"sync"
+	"time"
+
+	snell "github.com/sagernet/sing-snell"
+	"github.com/sagernet/sing-snell/internal/eof"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
+)
+
+const (
+	// Surge 6.7.0 (11520): SNConnectorEngineAdapterV4::encryptData:outData: uses these v4 frame sizing constants.
+	maxPayload           = snell.MaxPayloadLen
+	frameSize            = 1460
+	firstRecordOverhead  = 55
+	resetRecordOverhead  = 39
+	initialPaddingMin    = 0x100
+	initialPaddingSpan   = 0x100
+	maxInitialPaddingLen = initialPaddingMin + initialPaddingSpan - 1
+	// Surge 6.7.0 (11520): FUN_100012944 compares time(0) deltas against 0x1f.
+	framePayloadResetInterval = 31
+)
+
+type reader struct {
+	upstream         io.Reader
+	bufferedUpstream *standardbufio.Reader
+	psk              []byte
+	cipher           cipher.AEAD
+	nonce            []byte
+	cache            *buf.Buffer
+	readWaitOptions  N.ReadWaitOptions
+}
+
+func (r *reader) initialize() error {
+	if r.cipher != nil {
+		return nil
+	}
+	if r.bufferedUpstream == nil {
+		r.bufferedUpstream = standardbufio.NewReader(r.upstream)
+	}
+	salt := make([]byte, snell.SaltLen)
+	_, err := io.ReadFull(r.bufferedUpstream, salt)
+	if err != nil {
+		return err
+	}
+	aead, err := snell.NewAEAD(snell.DeriveKey(r.psk, salt))
+	if err != nil {
+		return err
+	}
+	r.cipher = aead
+	r.nonce = make([]byte, snell.NonceLen)
+	return nil
+}
+
+func (r *reader) ReadRecord() (*buf.Buffer, error) {
+	err := r.initialize()
+	if err != nil {
+		return nil, err
+	}
+	headerCipher := buf.NewSize(snell.HeaderCipherLen)
+	_, err = headerCipher.ReadFullFrom(r.bufferedUpstream, snell.HeaderCipherLen)
+	if err != nil {
+		headerCipher.Release()
+		return nil, err
+	}
+	_, err = r.cipher.Open(headerCipher.Index(0), r.nonce, headerCipher.Bytes(), nil)
+	if err != nil {
+		headerCipher.Release()
+		return nil, E.Cause(err, "open record header")
+	}
+	snell.IncreaseNonce(r.nonce)
+	header := headerCipher.To(snell.HeaderPlainLen)
+	if header[0] != snell.HeaderVersion {
+		headerCipher.Release()
+		return nil, E.Extend(snell.ErrBadVersion, header[0])
+	}
+	paddingLen := int(binary.BigEndian.Uint16(header[3:5]))
+	payloadLen := int(binary.BigEndian.Uint16(header[5:7]))
+	headerCipher.Release()
+
+	if payloadLen == 0 {
+		// Surge 6.7.0 (11520): SNConnectorEngineAdapterV4::decryptData:outData:
+		// returns "ZERO CHUNK with remaining data." when the EOF record leaves
+		// bytes in the internal decrypt input buffer.
+		if r.bufferedUpstream.Buffered() > 0 {
+			return nil, E.New("snell: zero chunk has trailing data")
+		}
+		return nil, io.EOF
+	}
+
+	var padding *buf.Buffer
+	if paddingLen > 0 {
+		padding = buf.NewSize(paddingLen)
+		_, err = padding.ReadFullFrom(r.bufferedUpstream, paddingLen)
+		if err != nil {
+			padding.Release()
+			return nil, eof.Unexpected(err)
+		}
+	}
+	body := r.readWaitOptions.NewBufferSize(payloadLen + snell.AEADTagLen)
+	_, err = body.ReadFullFrom(r.bufferedUpstream, payloadLen+snell.AEADTagLen)
+	if err != nil {
+		if padding != nil {
+			padding.Release()
+		}
+		body.Release()
+		return nil, eof.Unexpected(err)
+	}
+	if padding != nil {
+		paddingBytes := padding.Bytes()
+		payloadCipher := body.Bytes()
+		limit := min(len(paddingBytes), len(payloadCipher))
+		for index := 0; index < limit; index += 2 {
+			paddingBytes[index], payloadCipher[index] = payloadCipher[index], paddingBytes[index]
+		}
+		padding.Release()
+	}
+	payloadCipher := body.Bytes()
+	_, err = r.cipher.Open(payloadCipher[:0], r.nonce, payloadCipher, nil)
+	if err != nil {
+		body.Release()
+		return nil, E.Cause(err, "open record payload")
+	}
+	snell.IncreaseNonce(r.nonce)
+	body.Truncate(payloadLen)
+	r.readWaitOptions.PostReturn(body)
+	return body, nil
+}
+
+func (r *reader) NextRecord() (*buf.Buffer, error) {
+	record := r.cache
+	if record != nil {
+		r.cache = nil
+		if record.IsEmpty() {
+			record.Release()
+		} else {
+			return record, nil
+		}
+	}
+	return r.ReadRecord()
+}
+
+func (r *reader) SetCache(cache *buf.Buffer) {
+	r.cache = cache
+}
+
+func (r *reader) ReleaseCache() {
+	if r.cache != nil {
+		r.cache.Release()
+		r.cache = nil
+	}
+}
+
+func (r *reader) Read(p []byte) (n int, err error) {
+	for {
+		if r.cache != nil {
+			if r.cache.IsEmpty() {
+				r.cache.Release()
+				r.cache = nil
+			} else {
+				n = copy(p, r.cache.Bytes())
+				r.cache.Advance(n)
+				return
+			}
+		}
+		r.cache, err = r.ReadRecord()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (r *reader) ReadBuffer(buffer *buf.Buffer) error {
+	for {
+		if r.cache != nil {
+			if r.cache.IsEmpty() {
+				r.cache.Release()
+				r.cache = nil
+			} else {
+				n, _ := buffer.Write(r.cache.Bytes())
+				r.cache.Advance(n)
+				return nil
+			}
+		}
+		var err error
+		r.cache, err = r.ReadRecord()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (r *reader) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	r.readWaitOptions = options
+	return false
+}
+
+func (r *reader) WaitReadBuffer() (buffer *buf.Buffer, err error) {
+	for {
+		if r.cache == nil {
+			return r.ReadRecord()
+		}
+		buffer = r.cache
+		r.cache = nil
+		if buffer.IsEmpty() {
+			buffer.Release()
+			continue
+		}
+		if buffer.Start() >= r.readWaitOptions.FrontHeadroom && buffer.FreeLen() >= r.readWaitOptions.RearHeadroom {
+			return
+		}
+		buffer = r.readWaitOptions.Copy(buffer)
+		return buffer, nil
+	}
+}
+
+func (r *reader) Upstream() any {
+	return r.upstream
+}
+
+type writer struct {
+	upstream          io.Writer
+	psk               []byte
+	cipher            cipher.AEAD
+	nonce             []byte
+	salt              []byte
+	saltSent          bool
+	initialPaddingLen int
+	payloadLimit      int
+	lastWriteUnix     int64
+	access            sync.Mutex
+}
+
+func (w *writer) initialize() error {
+	if w.cipher != nil {
+		return nil
+	}
+	salt := make([]byte, snell.SaltLen)
+	_, err := io.ReadFull(rand.Reader, salt)
+	if err != nil {
+		return err
+	}
+	aead, err := snell.NewAEAD(snell.DeriveKey(w.psk, salt))
+	if err != nil {
+		return err
+	}
+	paddingDelta, err := rand.Int(rand.Reader, big.NewInt(initialPaddingSpan))
+	if err != nil {
+		return err
+	}
+	w.cipher = aead
+	w.nonce = make([]byte, snell.NonceLen)
+	w.salt = salt
+	w.initialPaddingLen = initialPaddingMin + int(paddingDelta.Int64())
+	return nil
+}
+
+func (w *writer) payloadLimitFor(nowUnix int64) int {
+	if !w.saltSent {
+		return frameSize - firstRecordOverhead - w.initialPaddingLen
+	}
+	if w.lastWriteUnix != 0 && nowUnix-w.lastWriteUnix < framePayloadResetInterval {
+		if w.payloadLimit > 0 {
+			return w.payloadLimit
+		}
+		return frameSize - resetRecordOverhead
+	}
+	return frameSize - resetRecordOverhead
+}
+
+func (w *writer) advancePayloadLimit(payloadLimit int, nowUnix int64) {
+	w.lastWriteUnix = nowUnix
+	if payloadLimit <= maxPayload-1 {
+		nextPayloadLimit := payloadLimit + frameSize - resetRecordOverhead
+		w.payloadLimit = min(nextPayloadLimit, maxPayload)
+	} else {
+		w.payloadLimit = maxPayload
+	}
+}
+
+func (w *writer) nextPayloadLimit() int {
+	nowUnix := time.Now().Unix()
+	payloadLimit := w.payloadLimitFor(nowUnix)
+	if payloadLimit <= 0 || payloadLimit > maxPayload {
+		panic("snell: invalid v4 payload limit")
+	}
+	w.advancePayloadLimit(payloadLimit, nowUnix)
+	return payloadLimit
+}
+
+func (w *writer) framePaddingLen(payloadLen int) int {
+	if w.saltSent || payloadLen == 0 {
+		return 0
+	}
+	return w.initialPaddingLen
+}
+
+func (w *writer) writeBytesLocked(p []byte) error {
+	err := w.initialize()
+	if err != nil {
+		return err
+	}
+	// Surge 6.7.0 (11520): SNConnectorEngineAdapterV4::encryptData:outData: updates the next payload limit once for
+	// each encryptData call, then splits that call using the same limit.
+	record, err := w.makeSliceRecordLocked(p, w.nextPayloadLimit())
+	if err != nil {
+		return err
+	}
+	return w.writeRecordLocked(record)
+}
+
+func (w *writer) makeSliceRecordLocked(data []byte, payloadLimit int) (*buf.Buffer, error) {
+	recordCount := max((len(data)+payloadLimit-1)/payloadLimit, 1)
+	outLen := len(data) + recordCount*(snell.HeaderCipherLen+snell.AEADTagLen)
+	if !w.saltSent {
+		outLen += snell.SaltLen + w.initialPaddingLen
+	}
+	out := buf.NewSize(outLen)
+	for {
+		recordLen := min(len(data), payloadLimit)
+		err := w.sealRecordLocked(out, data[:recordLen], w.framePaddingLen(recordLen))
+		if err != nil {
+			out.Release()
+			return nil, err
+		}
+		data = data[recordLen:]
+		if len(data) == 0 {
+			return out, nil
+		}
+	}
+}
+
+func (w *writer) sealRecordLocked(out *buf.Buffer, payload []byte, paddingLen int) error {
+	if len(payload) > maxPayload || paddingLen > maxPayload {
+		panic("snell: v4 record exceeds maximum")
+	}
+	if len(payload) == 0 && paddingLen != 0 {
+		panic("snell: zero-length v4 record carries padding")
+	}
+	if !w.saltSent {
+		common.Must1(out.Write(w.salt))
+		w.saltSent = true
+	}
+	header := out.Extend(snell.HeaderCipherLen)
+	header[0] = snell.HeaderVersion
+	header[1] = 0
+	header[2] = 0
+	binary.BigEndian.PutUint16(header[3:5], uint16(paddingLen))
+	binary.BigEndian.PutUint16(header[5:7], uint16(len(payload)))
+	w.cipher.Seal(header[:0], w.nonce, header[:snell.HeaderPlainLen], nil)
+	snell.IncreaseNonce(w.nonce)
+	padding := out.Extend(paddingLen)
+	if len(payload) > 0 {
+		payloadCipher := out.Extend(len(payload) + snell.AEADTagLen)
+		copy(payloadCipher, payload)
+		w.cipher.Seal(payloadCipher[:0], w.nonce, payloadCipher[:len(payload)], nil)
+		snell.IncreaseNonce(w.nonce)
+		if paddingLen > 0 {
+			err := w.fillPadding(padding, payloadCipher)
+			if err != nil {
+				return err
+			}
+			limit := min(len(padding), len(payloadCipher))
+			for index := 0; index < limit; index += 2 {
+				padding[index], payloadCipher[index] = payloadCipher[index], padding[index]
+			}
+		}
+	}
+	return nil
+}
+
+func (w *writer) writeRecordLocked(record *buf.Buffer) error {
+	defer record.Release()
+	return common.Error(w.upstream.Write(record.Bytes()))
+}
+
+// paddingRandom stands in for the rand() Surge draws from once per padding
+// bit: a ChaCha8 stream seeded from crypto/rand, made for one padding. Reading
+// crypto/rand four bytes at a time, a first record's 2000-4000 bits cost
+// 200µs and 3100 allocations, serialized across connections by the darwin
+// arc4random lock; rand() is no cryptographic source either.
+type paddingRandom struct {
+	*mathrand.ChaCha8
+}
+
+func newPaddingRandom() (paddingRandom, error) {
+	var seed [32]byte
+	_, err := io.ReadFull(rand.Reader, seed[:])
+	if err != nil {
+		return paddingRandom{}, err
+	}
+	return paddingRandom{mathrand.NewChaCha8(seed)}, nil
+}
+
+func (r paddingRandom) int31() int {
+	return int(r.Uint64() & 0x7fffffff)
+}
+
+func (w *writer) makeBufferRecordLocked(buffer *buf.Buffer, paddingLen int) (*buf.Buffer, error) {
+	err := w.initialize()
+	if err != nil {
+		return nil, err
+	}
+	dataLen := buffer.Len()
+	if dataLen > maxPayload || paddingLen > maxPayload {
+		panic("snell: v4 record exceeds maximum")
+	}
+	if dataLen == 0 && paddingLen != 0 {
+		panic("snell: zero-length v4 record carries padding")
+	}
+	saltLen := 0
+	if !w.saltSent {
+		saltLen = snell.SaltLen
+	}
+	frontLen := saltLen + snell.HeaderCipherLen + paddingLen
+	prefix := buffer.ExtendHeader(frontLen)
+	if saltLen > 0 {
+		copy(prefix[:saltLen], w.salt)
+		w.saltSent = true
+	}
+	header := prefix[saltLen : saltLen+snell.HeaderCipherLen]
+	header[0] = snell.HeaderVersion
+	header[1] = 0
+	header[2] = 0
+	binary.BigEndian.PutUint16(header[3:5], uint16(paddingLen))
+	binary.BigEndian.PutUint16(header[5:7], uint16(dataLen))
+	w.cipher.Seal(header[:0], w.nonce, header[:snell.HeaderPlainLen], nil)
+	snell.IncreaseNonce(w.nonce)
+	if dataLen > 0 {
+		payloadCipher := buffer.From(frontLen)
+		buffer.Extend(snell.AEADTagLen)
+		w.cipher.Seal(payloadCipher[:0], w.nonce, payloadCipher[:dataLen], nil)
+		snell.IncreaseNonce(w.nonce)
+		if paddingLen > 0 {
+			padding := prefix[saltLen+snell.HeaderCipherLen:]
+			payloadCipher = buffer.From(frontLen)
+			err = w.fillPadding(padding, payloadCipher)
+			if err != nil {
+				return nil, err
+			}
+			limit := min(len(padding), len(payloadCipher))
+			for index := 0; index < limit; index += 2 {
+				padding[index], payloadCipher[index] = payloadCipher[index], padding[index]
+			}
+		}
+	}
+	return buffer, nil
+}
+
+func (w *writer) writeBufferRecordLocked(buffer *buf.Buffer, paddingLen int) error {
+	record, err := w.makeBufferRecordLocked(buffer, paddingLen)
+	if err != nil {
+		return err
+	}
+	return w.writeRecordLocked(record)
+}
+
+func (w *writer) fillPadding(padding []byte, payloadCipher []byte) error {
+	if len(padding) == 0 {
+		return nil
+	}
+	payloadOnes := 0
+	// Surge 6.7.0 (11520): FUN_100012b24 counts ones only over complete
+	// 32-bit chunks, but computes zeros against the full payload cipher length.
+	payloadCountLen := len(payloadCipher) &^ 3
+	for _, payloadByte := range payloadCipher[:payloadCountLen] {
+		payloadOnes += bits.OnesCount8(payloadByte)
+	}
+	payloadZeros := 8*len(payloadCipher) - payloadOnes
+	if payloadZeros <= 0 {
+		_, err := io.ReadFull(rand.Reader, padding)
+		return err
+	}
+
+	ratio := float64(payloadOnes) / float64(payloadZeros)
+	if ratio <= 0.5 || ratio >= 1.6 {
+		_, err := io.ReadFull(rand.Reader, padding)
+		return err
+	}
+
+	targetRatioBase := 1.6
+	if payloadZeros < payloadOnes {
+		targetRatioBase = 0.4
+	}
+	// Surge 6.7.0 (11520): FUN_100012944 derives the target padding ratio as
+	// base + rand()/2147483647.0/10, using the process rand() 31-bit range.
+	random, err := newPaddingRandom()
+	if err != nil {
+		return err
+	}
+	targetRatio := targetRatioBase + float64(random.int31())/2147483647.0/10
+	totalBits := 8 * (len(padding) + len(payloadCipher))
+	targetOnes := int(float64(totalBits)*(targetRatio/(targetRatio+1)) - float64(payloadOnes))
+	if targetOnes < 0 || targetOnes > 8*len(padding) {
+		_, err = io.ReadFull(rand.Reader, padding)
+		return err
+	}
+	return fillPaddingWithBitCount(random, padding, targetOnes)
+}
+
+func fillPaddingWithBitCount(random paddingRandom, padding []byte, oneBits int) error {
+	totalBits := 8 * len(padding)
+	if oneBits < 0 || oneBits > totalBits {
+		panic("snell: invalid padding bit count")
+	}
+	bitset := make([]byte, totalBits)
+	for index := range oneBits {
+		bitset[index] = 1
+	}
+	// Surge 6.7.0 (11520): FUN_100012eb8 shuffles from the front and maps
+	// rand() with division by RAND_MAX/remaining+1, preserving its modulo bias.
+	position := 0
+	remaining := totalBits
+	for remaining != 1 {
+		randomValue := random.int31()
+		divisor := 0
+		if remaining != 0 {
+			divisor = 0x7fffffff / remaining
+		}
+		swapIndex := position + randomValue/(divisor+1)
+		bitset[swapIndex], bitset[position] = bitset[position], bitset[swapIndex]
+		position++
+		remaining--
+	}
+	clear(padding)
+	for index, bit := range bitset {
+		if bit == 1 {
+			padding[index/8] |= 1 << uint(index%8)
+		}
+	}
+	return nil
+}
+
+func (w *writer) Write(p []byte) (n int, err error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.access.Lock()
+	defer w.access.Unlock()
+	err = w.writeBytesLocked(p)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *writer) WriteZeroChunk() error {
+	w.access.Lock()
+	defer w.access.Unlock()
+	// Surge 6.7.0 (11520): FUN_100012944 advances the growth window before
+	// calling FUN_100012b24 even when encrypting a zero-length EOF record.
+	return w.writeBytesLocked(nil)
+}
+
+func (w *writer) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	dataLen := buffer.Len()
+	if dataLen == 0 {
+		return nil
+	}
+	w.access.Lock()
+	defer w.access.Unlock()
+	err := w.initialize()
+	if err != nil {
+		return err
+	}
+	nowUnix := time.Now().Unix()
+	payloadLimit := w.payloadLimitFor(nowUnix)
+	if payloadLimit <= 0 || payloadLimit > maxPayload {
+		panic("snell: invalid v4 payload limit")
+	}
+	if dataLen > payloadLimit {
+		return w.writeBytesLocked(buffer.Bytes())
+	}
+	w.advancePayloadLimit(payloadLimit, nowUnix)
+	paddingLen := w.framePaddingLen(dataLen)
+	return w.writeBufferRecordLocked(buffer, paddingLen)
+}
+
+func (w *writer) CreateVectorisedWriter() (N.VectorisedWriter, bool) {
+	upstreamWriter, created := bufio.CreateVectorisedWriter(w.upstream)
+	if !created {
+		return nil, false
+	}
+	return w.CreateVectorisedWriterFor(upstreamWriter), true
+}
+
+func (w *writer) CreateVectorisedWriterFor(upstream N.VectorisedWriter) N.VectorisedWriter {
+	return &vectorisedWriter{writer: w, upstream: upstream}
+}
+
+type vectorisedWriter struct {
+	writer   *writer
+	upstream N.VectorisedWriter
+}
+
+func (w *vectorisedWriter) WriteVectorised(buffers []*buf.Buffer) error {
+	var records []*buf.Buffer
+	defer func() {
+		buf.ReleaseMulti(records)
+	}()
+	recordWriter := w.writer
+	recordWriter.access.Lock()
+	defer recordWriter.access.Unlock()
+	payloadLimit := 0
+	for index, buffer := range buffers {
+		if buffer.IsEmpty() {
+			buffer.Release()
+			continue
+		}
+		if payloadLimit == 0 {
+			err := recordWriter.initialize()
+			if err != nil {
+				buffer.Release()
+				buf.ReleaseMulti(buffers[index+1:])
+				return err
+			}
+			// Surge 6.7.0 (11520): SNConnectorEngineAdapterV4::encryptData:outData: advances the growth window once per
+			// call; a vectorised write is one caller-visible write here.
+			payloadLimit = recordWriter.nextPayloadLimit()
+		}
+		dataLen := buffer.Len()
+		if dataLen <= payloadLimit {
+			record, err := recordWriter.makeBufferRecordLocked(buffer, recordWriter.framePaddingLen(dataLen))
+			if err != nil {
+				buffer.Release()
+				buf.ReleaseMulti(buffers[index+1:])
+				return err
+			}
+			records = append(records, record)
+			continue
+		}
+		frontHeadroom := N.CalculateFrontHeadroom(recordWriter)
+		rearHeadroom := N.CalculateRearHeadroom(recordWriter)
+		for data := buffer.Bytes(); len(data) > 0; {
+			recordLen := min(len(data), payloadLimit)
+			chunk := buf.NewSize(frontHeadroom + recordLen + rearHeadroom)
+			chunk.Resize(frontHeadroom, 0)
+			common.Must1(chunk.Write(data[:recordLen]))
+			record, err := recordWriter.makeBufferRecordLocked(chunk, recordWriter.framePaddingLen(recordLen))
+			if err != nil {
+				chunk.Release()
+				buffer.Release()
+				buf.ReleaseMulti(buffers[index+1:])
+				return err
+			}
+			records = append(records, record)
+			data = data[recordLen:]
+		}
+		buffer.Release()
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	flushRecords := records
+	records = nil
+	return w.upstream.WriteVectorised(flushRecords)
+}
+
+func (w *writer) CreatePacketVectorisedWriterFor(upstream N.VectorisedWriter) N.VectorisedWriter {
+	return &packetVectorisedWriter{writer: w, upstream: upstream}
+}
+
+type packetVectorisedWriter struct {
+	writer   *writer
+	upstream N.VectorisedWriter
+}
+
+func (w *packetVectorisedWriter) WriteVectorised(buffers []*buf.Buffer) error {
+	var records []*buf.Buffer
+	defer func() {
+		buf.ReleaseMulti(records)
+	}()
+	recordWriter := w.writer
+	recordWriter.access.Lock()
+	defer recordWriter.access.Unlock()
+	err := recordWriter.initialize()
+	if err != nil {
+		buf.ReleaseMulti(buffers)
+		return err
+	}
+	var messageTooLongErr error
+	for index, buffer := range buffers {
+		if buffer.IsEmpty() {
+			buffer.Release()
+			continue
+		}
+		if buffer.Len() > maxPayload {
+			buffer.Release()
+			messageTooLongErr = snell.ErrPayloadTooLarge
+			continue
+		}
+		paddingLen := recordWriter.framePaddingLen(buffer.Len())
+		record, err := recordWriter.makeBufferRecordLocked(buffer, paddingLen)
+		if err != nil {
+			buffer.Release()
+			buf.ReleaseMulti(buffers[index+1:])
+			return err
+		}
+		records = append(records, record)
+	}
+	if len(records) == 0 {
+		return messageTooLongErr
+	}
+	flushRecords := records
+	records = nil
+	err = w.upstream.WriteVectorised(flushRecords)
+	if err != nil {
+		return err
+	}
+	return messageTooLongErr
+}
+
+func (w *writer) WritePacketBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	dataLen := buffer.Len()
+	if dataLen > maxPayload {
+		return snell.ErrPayloadTooLarge
+	}
+	w.access.Lock()
+	defer w.access.Unlock()
+	err := w.initialize()
+	if err != nil {
+		return err
+	}
+	// Surge 6.10.0 (12500): -[SGUDPConnectorSnellV4 prepareEncryptContext] enables
+	// datagram mode, in which SNConnectorEngineAdapterV4::encryptData:outData:
+	// skips the growth window and seals each datagram as one record.
+	return w.writeBufferRecordLocked(buffer, w.framePaddingLen(dataLen))
+}
+
+func (w *writer) FrontHeadroom() int {
+	if w.saltSent {
+		return snell.HeaderCipherLen
+	}
+	return snell.SaltLen + snell.HeaderCipherLen + maxInitialPaddingLen
+}
+
+func (w *writer) RearHeadroom() int {
+	return snell.AEADTagLen
+}
+
+func (w *writer) WriterMTU() int {
+	return maxPayload
+}
+
+func (w *writer) Upstream() any {
+	return w.upstream
+}
+
+var (
+	_ N.ExtendedReader         = (*reader)(nil)
+	_ N.ReadWaiter             = (*reader)(nil)
+	_ N.ExtendedWriter         = (*writer)(nil)
+	_ N.VectorisedWriteCreator = (*writer)(nil)
+	_ N.VectorisedWriter       = (*vectorisedWriter)(nil)
+	_ N.VectorisedWriter       = (*packetVectorisedWriter)(nil)
+	_ N.FrontHeadroom          = (*writer)(nil)
+	_ N.RearHeadroom           = (*writer)(nil)
+	_ N.WriterWithMTU          = (*writer)(nil)
+)
